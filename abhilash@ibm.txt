@@ -1,0 +1,523 @@
+import os
+import json
+import logging
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Tuple
+import re
+
+# IBM Watson imports
+from ibm_watson import NaturalLanguageUnderstandingV1
+from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
+from ibm_watson.natural_language_understanding_v1 import Features, EntitiesOptions, KeywordsOptions
+
+# Hugging Face imports
+from transformers import (
+    AutoTokenizer, AutoModelForSequenceClassification,
+    AutoModelForTokenClassification, pipeline
+)
+import torch
+
+# Additional libraries
+import requests
+from dataclasses import dataclass
+from enum import Enum
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class VerificationStatus(Enum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    REQUIRES_REVIEW = "requires_review"
+    WARNING = "warning"
+
+@dataclass
+class Prescription:
+    patient_id: str
+    patient_name: str
+    age: int
+    weight: float
+    allergies: List[str]
+    medications: List[Dict]
+    prescriber_id: str
+    date_prescribed: datetime
+
+@dataclass
+class VerificationResult:
+    status: VerificationStatus
+    confidence: float
+    issues: List[str]
+    warnings: List[str]
+    recommendations: List[str]
+
+class IBMWatsonAnalyzer:
+    """IBM Watson Natural Language Understanding for prescription text analysis"""
+    
+    def __init__(self, api_key: str, url: str):
+        authenticator = IAMAuthenticator(api_key)
+        self.nlu = NaturalLanguageUnderstandingV1(
+            version='2022-04-07',
+            authenticator=authenticator
+        )
+        self.nlu.set_service_url(url)
+    
+    def analyze_prescription_text(self, prescription_text: str) -> Dict:
+        """Analyze prescription text using Watson NLU"""
+        try:
+            response = self.nlu.analyze(
+                text=prescription_text,
+                features=Features(
+                    entities=EntitiesOptions(
+                        model='alchemy',
+                        sentiment=True,
+                        limit=50
+                    ),
+                    keywords=KeywordsOptions(
+                        sentiment=True,
+                        emotion=True,
+                        limit=50
+                    )
+                )
+            ).get_result()
+            
+            return self._extract_medical_entities(response)
+        except Exception as e:
+            logger.error(f"Watson NLU analysis failed: {e}")
+            return {"entities": [], "keywords": []}
+    
+    def _extract_medical_entities(self, response: Dict) -> Dict:
+        """Extract relevant medical entities from Watson response"""
+        medical_entities = {
+            "medications": [],
+            "dosages": [],
+            "frequencies": [],
+            "conditions": []
+        }
+        
+        for entity in response.get('entities', []):
+            entity_type = entity.get('type', '').lower()
+            text = entity.get('text', '')
+            confidence = entity.get('confidence', 0)
+            
+            if 'drug' in entity_type or 'medication' in entity_type:
+                medical_entities["medications"].append({
+                    "name": text,
+                    "confidence": confidence
+                })
+            elif 'quantity' in entity_type or 'number' in entity_type:
+                medical_entities["dosages"].append({
+                    "value": text,
+                    "confidence": confidence
+                })
+        
+        return medical_entities
+
+class HuggingFaceModels:
+    """Hugging Face models for various medical NLP tasks"""
+    
+    def __init__(self):
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        logger.info(f"Using device: {self.device}")
+        
+        # Initialize models
+        self._load_models()
+    
+    def _load_models(self):
+        """Load pre-trained Hugging Face models"""
+        try:
+            # Medical NER model for drug extraction
+            self.medical_ner = pipeline(
+                "ner",
+                model="d4data/biomedical-ner-all",
+                tokenizer="d4data/biomedical-ner-all",
+                aggregation_strategy="simple",
+                device=0 if torch.cuda.is_available() else -1
+            )
+            
+            # Text classification for prescription validation
+            self.prescription_classifier = pipeline(
+                "text-classification",
+                model="microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract",
+                device=0 if torch.cuda.is_available() else -1
+            )
+            
+            # Drug interaction classifier
+            self.interaction_classifier = pipeline(
+                "text-classification",
+                model="allenai/scibert_scivocab_uncased",
+                device=0 if torch.cuda.is_available() else -1
+            )
+            
+            logger.info("All Hugging Face models loaded successfully")
+            
+        except Exception as e:
+            logger.error(f"Failed to load Hugging Face models: {e}")
+            raise
+    
+    def extract_medical_entities(self, text: str) -> List[Dict]:
+        """Extract medical entities using biomedical NER"""
+        try:
+            entities = self.medical_ner(text)
+            return [
+                {
+                    "text": entity["word"],
+                    "label": entity["entity_group"],
+                    "confidence": entity["score"],
+                    "start": entity["start"],
+                    "end": entity["end"]
+                }
+                for entity in entities
+            ]
+        except Exception as e:
+            logger.error(f"Medical NER extraction failed: {e}")
+            return []
+    
+    def classify_prescription_validity(self, prescription_text: str) -> Dict:
+        """Classify prescription validity using medical language model"""
+        try:
+            result = self.prescription_classifier(prescription_text)
+            return {
+                "is_valid": result[0]["label"] == "VALID" if isinstance(result, list) else True,
+                "confidence": result[0]["score"] if isinstance(result, list) else 0.5
+            }
+        except Exception as e:
+            logger.error(f"Prescription classification failed: {e}")
+            return {"is_valid": True, "confidence": 0.5}
+
+class DrugInteractionChecker:
+    """Check for drug interactions using external APIs and models"""
+    
+    def __init__(self):
+        self.known_interactions = self._load_interaction_database()
+    
+    def _load_interaction_database(self) -> Dict:
+        """Load known drug interactions database"""
+        # In production, this would load from a comprehensive database
+        return {
+            "warfarin": ["aspirin", "ibuprofen", "acetaminophen"],
+            "digoxin": ["furosemide", "spironolactone"],
+            "metformin": ["contrast_dye", "alcohol"],
+            "lisinopril": ["potassium_supplements", "spironolactone"],
+            "simvastatin": ["erythromycin", "clarithromycin", "grapefruit"]
+        }
+    
+    def check_interactions(self, medications: List[str]) -> List[Dict]:
+        """Check for drug-drug interactions"""
+        interactions = []
+        medications_lower = [med.lower().strip() for med in medications]
+        
+        for i, med1 in enumerate(medications_lower):
+            for j, med2 in enumerate(medications_lower[i+1:], i+1):
+                interaction = self._check_pair_interaction(med1, med2)
+                if interaction:
+                    interactions.append({
+                        "drug1": medications[i],
+                        "drug2": medications[j],
+                        "severity": interaction["severity"],
+                        "description": interaction["description"]
+                    })
+        
+        return interactions
+    
+    def _check_pair_interaction(self, drug1: str, drug2: str) -> Optional[Dict]:
+        """Check interaction between two drugs"""
+        for drug, interacting_drugs in self.known_interactions.items():
+            if drug in drug1.lower() and any(inter in drug2.lower() for inter in interacting_drugs):
+                return {
+                    "severity": "moderate",
+                    "description": f"Potential interaction between {drug1} and {drug2}"
+                }
+            elif drug in drug2.lower() and any(inter in drug1.lower() for inter in interacting_drugs):
+                return {
+                    "severity": "moderate", 
+                    "description": f"Potential interaction between {drug1} and {drug2}"
+                }
+        return None
+
+class DosageValidator:
+    """Validate medication dosages based on patient characteristics"""
+    
+    def __init__(self):
+        self.dosage_ranges = self._load_dosage_database()
+    
+    def _load_dosage_database(self) -> Dict:
+        """Load standard dosage ranges for common medications"""
+        return {
+            "metformin": {
+                "adult": {"min": 500, "max": 2000, "unit": "mg", "frequency": "daily"},
+                "elderly": {"min": 250, "max": 1000, "unit": "mg", "frequency": "daily"}
+            },
+            "lisinopril": {
+                "adult": {"min": 2.5, "max": 40, "unit": "mg", "frequency": "daily"},
+                "elderly": {"min": 2.5, "max": 20, "unit": "mg", "frequency": "daily"}
+            },
+            "simvastatin": {
+                "adult": {"min": 10, "max": 80, "unit": "mg", "frequency": "daily"},
+                "elderly": {"min": 5, "max": 40, "unit": "mg", "frequency": "daily"}
+            }
+        }
+    
+    def validate_dosage(self, medication: str, dosage: float, patient_age: int, patient_weight: float) -> Dict:
+        """Validate medication dosage for patient"""
+        medication_lower = medication.lower().strip()
+        
+        for drug_name, ranges in self.dosage_ranges.items():
+            if drug_name in medication_lower:
+                patient_category = "elderly" if patient_age >= 65 else "adult"
+                range_info = ranges.get(patient_category, ranges["adult"])
+                
+                is_valid = range_info["min"] <= dosage <= range_info["max"]
+                
+                return {
+                    "is_valid": is_valid,
+                    "recommended_range": f"{range_info['min']}-{range_info['max']} {range_info['unit']}",
+                    "frequency": range_info["frequency"],
+                    "severity": "high" if not is_valid else "none"
+                }
+        
+        return {"is_valid": True, "severity": "none", "note": "Dosage not in database"}
+
+class AllergyChecker:
+    """Check for drug allergies and contraindications"""
+    
+    def __init__(self):
+        self.allergy_database = self._load_allergy_database()
+    
+    def _load_allergy_database(self) -> Dict:
+        """Load drug allergy and contraindication database"""
+        return {
+            "penicillin": ["amoxicillin", "ampicillin", "penicillin_v"],
+            "sulfa": ["sulfamethoxazole", "trimethoprim", "furosemide"],
+            "aspirin": ["aspirin", "salicylates", "nsaids"],
+            "latex": ["certain_medications_with_latex_packaging"]
+        }
+    
+    def check_allergies(self, medications: List[str], patient_allergies: List[str]) -> List[Dict]:
+        """Check for potential allergic reactions"""
+        allergy_warnings = []
+        
+        for allergy in patient_allergies:
+            allergy_lower = allergy.lower().strip()
+            
+            for medication in medications:
+                medication_lower = medication.lower().strip()
+                
+                if allergy_lower in self.allergy_database:
+                    contraindicated_drugs = self.allergy_database[allergy_lower]
+                    for contraindicated in contraindicated_drugs:
+                        if contraindicated in medication_lower:
+                            allergy_warnings.append({
+                                "medication": medication,
+                                "allergy": allergy,
+                                "severity": "high",
+                                "recommendation": f"Avoid {medication} due to {allergy} allergy"
+                            })
+        
+        return allergy_warnings
+
+class PrescriptionVerificationSystem:
+    """Main prescription verification system"""
+    
+    def __init__(self, watson_api_key: str, watson_url: str):
+        self.watson_analyzer = IBMWatsonAnalyzer(watson_api_key, watson_url)
+        self.hf_models = HuggingFaceModels()
+        self.interaction_checker = DrugInteractionChecker()
+        self.dosage_validator = DosageValidator()
+        self.allergy_checker = AllergyChecker()
+    
+    def verify_prescription(self, prescription: Prescription, prescription_text: str) -> VerificationResult:
+        """Main verification workflow"""
+        issues = []
+        warnings = []
+        recommendations = []
+        
+        try:
+            # Step 1: Watson NLU analysis
+            watson_analysis = self.watson_analyzer.analyze_prescription_text(prescription_text)
+            
+            # Step 2: Hugging Face entity extraction
+            hf_entities = self.hf_models.extract_medical_entities(prescription_text)
+            
+            # Step 3: Prescription validity classification
+            validity_check = self.hf_models.classify_prescription_validity(prescription_text)
+            
+            if not validity_check["is_valid"]:
+                issues.append("Prescription format appears invalid")
+            
+            # Step 4: Extract medication names
+            medications = self._extract_medications(prescription.medications)
+            
+            # Step 5: Drug interaction check
+            interactions = self.interaction_checker.check_interactions(medications)
+            for interaction in interactions:
+                if interaction["severity"] == "high":
+                    issues.append(f"High severity interaction: {interaction['description']}")
+                else:
+                    warnings.append(f"Potential interaction: {interaction['description']}")
+            
+            # Step 6: Dosage validation
+            for medication_info in prescription.medications:
+                dosage_check = self.dosage_validator.validate_dosage(
+                    medication_info["name"],
+                    medication_info["dosage"],
+                    prescription.age,
+                    prescription.weight
+                )
+                
+                if not dosage_check["is_valid"]:
+                    if dosage_check["severity"] == "high":
+                        issues.append(f"Invalid dosage for {medication_info['name']}")
+                    else:
+                        warnings.append(f"Dosage concern for {medication_info['name']}")
+                
+                if "recommended_range" in dosage_check:
+                    recommendations.append(
+                        f"{medication_info['name']}: Recommended range {dosage_check['recommended_range']}"
+                    )
+            
+            # Step 7: Allergy check
+            allergy_warnings = self.allergy_checker.check_allergies(medications, prescription.allergies)
+            for allergy_warning in allergy_warnings:
+                if allergy_warning["severity"] == "high":
+                    issues.append(allergy_warning["recommendation"])
+                else:
+                    warnings.append(allergy_warning["recommendation"])
+            
+            # Step 8: Determine final status
+            status = self._determine_status(issues, warnings, validity_check["confidence"])
+            confidence = self._calculate_confidence(validity_check["confidence"], len(issues), len(warnings))
+            
+            return VerificationResult(
+                status=status,
+                confidence=confidence,
+                issues=issues,
+                warnings=warnings,
+                recommendations=recommendations
+            )
+            
+        except Exception as e:
+            logger.error(f"Verification failed: {e}")
+            return VerificationResult(
+                status=VerificationStatus.REQUIRES_REVIEW,
+                confidence=0.0,
+                issues=[f"System error during verification: {str(e)}"],
+                warnings=[],
+                recommendations=["Manual review required due to system error"]
+            )
+    
+    def _extract_medications(self, medication_list: List[Dict]) -> List[str]:
+        """Extract medication names from prescription"""
+        return [med["name"] for med in medication_list]
+    
+    def _determine_status(self, issues: List[str], warnings: List[str], base_confidence: float) -> VerificationStatus:
+        """Determine verification status based on findings"""
+        if len(issues) > 0:
+            return VerificationStatus.REJECTED
+        elif len(warnings) > 2 or base_confidence < 0.7:
+            return VerificationStatus.REQUIRES_REVIEW
+        elif len(warnings) > 0:
+            return VerificationStatus.WARNING
+        else:
+            return VerificationStatus.APPROVED
+    
+    def _calculate_confidence(self, base_confidence: float, issue_count: int, warning_count: int) -> float:
+        """Calculate overall confidence score"""
+        confidence = base_confidence
+        confidence -= issue_count * 0.2
+        confidence -= warning_count * 0.1
+        return max(0.0, min(1.0, confidence))
+
+class PrescriptionReportGenerator:
+    """Generate detailed verification reports"""
+    
+    @staticmethod
+    def generate_report(prescription: Prescription, result: VerificationResult) -> Dict:
+        """Generate comprehensive verification report"""
+        return {
+            "prescription_id": f"RX_{prescription.patient_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            "patient_info": {
+                "name": prescription.patient_name,
+                "age": prescription.age,
+                "weight": prescription.weight,
+                "allergies": prescription.allergies
+            },
+            "verification_result": {
+                "status": result.status.value,
+                "confidence": round(result.confidence, 3),
+                "timestamp": datetime.now().isoformat()
+            },
+            "findings": {
+                "issues": result.issues,
+                "warnings": result.warnings,
+                "recommendations": result.recommendations
+            },
+            "medications": prescription.medications,
+            "prescriber_id": prescription.prescriber_id,
+            "date_prescribed": prescription.date_prescribed.isoformat()
+        }
+
+# Example usage and testing
+def main():
+    # Example configuration (replace with actual credentials)
+    WATSON_API_KEY = "your_watson_api_key_here"
+    WATSON_URL = "your_watson_url_here"
+    
+    try:
+        # Initialize system
+        verification_system = PrescriptionVerificationSystem(WATSON_API_KEY, WATSON_URL)
+        
+        # Example prescription
+        sample_prescription = Prescription(
+            patient_id="P12345",
+            patient_name="John Doe",
+            age=45,
+            weight=70.0,
+            allergies=["penicillin"],
+            medications=[
+                {"name": "metformin", "dosage": 1000, "unit": "mg", "frequency": "twice daily"},
+                {"name": "lisinopril", "dosage": 10, "unit": "mg", "frequency": "once daily"}
+            ],
+            prescriber_id="DR001",
+            date_prescribed=datetime.now()
+        )
+        
+        prescription_text = """
+        Patient: John Doe, Age: 45, Weight: 70kg
+        Allergies: Penicillin
+        Medications:
+        1. Metformin 1000mg twice daily for diabetes
+        2. Lisinopril 10mg once daily for hypertension
+        Prescriber: Dr. Smith
+        """
+        
+        # Verify prescription
+        result = verification_system.verify_prescription(sample_prescription, prescription_text)
+        
+        # Generate report
+        report = PrescriptionReportGenerator.generate_report(sample_prescription, result)
+        
+        # Print results
+        print("=== PRESCRIPTION VERIFICATION REPORT ===")
+        print(f"Status: {result.status.value}")
+        print(f"Confidence: {result.confidence:.3f}")
+        print(f"\nIssues ({len(result.issues)}):")
+        for issue in result.issues:
+            print(f"  - {issue}")
+        print(f"\nWarnings ({len(result.warnings)}):")
+        for warning in result.warnings:
+            print(f"  - {warning}")
+        print(f"\nRecommendations ({len(result.recommendations)}):")
+        for rec in result.recommendations:
+            print(f"  - {rec}")
+        
+        print(f"\nFull Report:")
+        print(json.dumps(report, indent=2))
+        
+    except Exception as e:
+        logger.error(f"Main execution failed: {e}")
+
+if __name__ == "__main__":
+    main()
